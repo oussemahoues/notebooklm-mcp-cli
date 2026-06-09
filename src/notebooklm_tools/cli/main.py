@@ -8,6 +8,7 @@ import typer
 
 from notebooklm_tools import __version__
 from notebooklm_tools.cli.commands.alias import app as alias_app
+from notebooklm_tools.cli.commands.auth import app as auth_app
 from notebooklm_tools.cli.commands.batch import app as batch_app
 from notebooklm_tools.cli.commands.chat import app as chat_app
 from notebooklm_tools.cli.commands.config import app as config_app
@@ -680,6 +681,7 @@ login_app.add_typer(profile_app, name="profile")
 app.add_typer(login_app, name="login")
 
 # Register noun-first subcommands (existing structure)
+app.add_typer(auth_app, name="auth", help="Session keepalive and token refresh")
 app.add_typer(notebook_app, name="notebook", help="Manage notebooks")
 app.add_typer(label_app, name="label", help="Manage source labels")
 app.add_typer(note_app, name="note", help="Manage notes")

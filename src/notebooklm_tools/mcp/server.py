@@ -249,6 +249,18 @@ Examples:
 
     set_query_timeout(args.query_timeout)
 
+    # Start the cookie-rotation keepalive daemon so an idle session never lapses
+    # Pure HTTP — no browser. Tune or disable via
+    # NOTEBOOKLM_KEEPALIVE_INTERVAL (seconds; 0 disables). mcp -> services only.
+    try:
+        from notebooklm_tools.services.auth import start_keepalive_daemon
+
+        keepalive_interval = float(os.environ.get("NOTEBOOKLM_KEEPALIVE_INTERVAL", "600"))
+        if keepalive_interval > 0:
+            start_keepalive_daemon(keepalive_interval)
+    except Exception as exc:  # never block server startup on keepalive
+        logging.getLogger("notebooklm_tools.mcp").debug("Keepalive daemon not started: %s", exc)
+
     # Run server with appropriate transport
     # show_banner=False prevents Rich box-drawing output that can corrupt
     # the JSON-RPC protocol on Windows (especially with non-English locales)

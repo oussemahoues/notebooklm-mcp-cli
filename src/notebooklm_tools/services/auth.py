@@ -22,10 +22,11 @@ call; class symbols re-resolve through PEP 562 `__getattr__`).
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, TypedDict
 
 from notebooklm_tools.core import auth as _core_auth
 
@@ -37,6 +38,7 @@ __all__ = [
     "AuthManager",  # noqa: F822 — provided lazily via PEP 562 __getattr__
     "AuthProbeResult",  # defined locally in this module
     "AuthTokens",  # noqa: F822 — provided lazily via PEP 562 __getattr__
+    "SessionRefreshResult",  # defined locally in this module
     "check_auth",
     "confirm_auth_via_api",
     "credentials_are_usable",
@@ -44,7 +46,9 @@ __all__ = [
     "get_auth_health_checker",
     "get_cache_path",
     "load_cached_tokens",
+    "refresh_session_cookies",
     "save_tokens_to_cache",
+    "start_keepalive_daemon",
     "validate_cookies",
 ]
 
@@ -82,6 +86,165 @@ def get_cache_path():
 def validate_cookies(cookies):
     """Re-export of `notebooklm_tools.core.auth.validate_cookies`."""
     return _core_auth.validate_cookies(cookies)
+
+
+# ---------------------------------------------------------------------------
+# Cookie-rotation keepalive (the recurring blocker: static cookies can't rotate)
+# ---------------------------------------------------------------------------
+#
+# A Google web session self-rotates: __Secure-1PSIDTS expires in ~10-15 min
+# unless refreshed via accounts.google.com/RotateCookies. A static snapshot
+# can't rotate it, so a captured session dies in ~10-20 min. These helpers do
+# the pure-HTTP rotation (no browser) and keep the on-disk profile fresh.
+
+
+class SessionRefreshResult(TypedDict):
+    """Outcome of a single cookie-rotation attempt.
+
+    - ``ok``: the attempt did not hit a hard failure (network/expired).
+    - ``rotated``: a cookie value actually changed and was persisted to disk.
+    - ``reason``: a short machine code when ``ok`` is False or nothing rotated
+      (e.g. ``"expired"``, ``"network_error: <Type>"``, ``"env_override"``,
+      ``"no_tokens"``).
+    """
+
+    ok: bool
+    rotated: bool
+    reason: str | None
+
+
+def _profile_cookies_to_dict(profile: Any) -> dict[str, str]:
+    """Flatten a profile's cookies (dict or list[dict]) to a name→value dict."""
+    cookies = getattr(profile, "cookies", None)
+    if isinstance(cookies, list):
+        return {c["name"]: c["value"] for c in cookies if "name" in c and "value" in c}
+    if isinstance(cookies, dict):
+        return cookies
+    return {}
+
+
+def refresh_session_cookies(profile: str | None = None) -> SessionRefreshResult:
+    """Rotate the short-lived Google session cookie and persist it (no browser).
+
+    Orchestration over ``core.keepalive.rotate_cookies``: loads the active
+    profile's cookies, pokes ``accounts.google.com/RotateCookies``, and writes
+    any refreshed values back to disk so the long-lived MCP server and the CLI
+    all observe the rotation. Powers both the in-process keepalive daemon and
+    the ``nlm auth refresh`` command (and the external scheduler recipe).
+
+    Args:
+        profile: Profile name to refresh; defaults to the configured default.
+
+    Returns:
+        A ``SessionRefreshResult``. Never raises — callers (daemon, CLI) get a
+        verdict, not an exception.
+    """
+    from notebooklm_tools.core.keepalive import RotationError, rotate_cookies
+
+    if os.environ.get("NOTEBOOKLM_COOKIES"):
+        # Env-var auth wins on every client init and cannot be written back.
+        return SessionRefreshResult(ok=False, rotated=False, reason="env_override")
+
+    if profile is None:
+        from notebooklm_tools.utils.config import get_config
+
+        profile = get_config().auth.default_profile
+
+    try:
+        manager = _core_auth.AuthManager(profile)
+        if not manager.profile_exists():
+            return SessionRefreshResult(ok=False, rotated=False, reason="no_tokens")
+        p = manager.load_profile()
+    except PermissionError as e:
+        # The credential store is inaccessible to this process token (e.g. the
+        # dir is owned by Administrators with no Users ACE and we are not
+        # elevated). Degrade cleanly instead of crashing the daemon/CLI.
+        logger.warning("refresh_session_cookies: credential store not accessible: %s", e)
+        return SessionRefreshResult(ok=False, rotated=False, reason="permission_denied")
+    except Exception as e:
+        logger.debug("refresh_session_cookies: profile load failed: %s", e)
+        return SessionRefreshResult(ok=False, rotated=False, reason="load_error")
+
+    cookie_dict = _profile_cookies_to_dict(p)
+    if not cookie_dict:
+        return SessionRefreshResult(ok=False, rotated=False, reason="no_tokens")
+
+    try:
+        updated = rotate_cookies(cookie_dict)
+    except RotationError:
+        # 401 — the master cookie itself is dead; only a fresh login recovers.
+        return SessionRefreshResult(ok=False, rotated=False, reason="expired")
+    except Exception as e:
+        logger.debug("refresh_session_cookies: rotate failed: %s", e)
+        return SessionRefreshResult(
+            ok=False, rotated=False, reason=f"network_error: {type(e).__name__}"
+        )
+
+    if not updated:
+        # Session is alive; Google just didn't hand back a fresh value this cycle.
+        return SessionRefreshResult(ok=True, rotated=False, reason=None)
+
+    try:
+        manager.save_profile(
+            cookies=updated,
+            csrf_token=p.csrf_token,
+            session_id=p.session_id,
+            email=p.email,
+            build_label=p.build_label,
+        )
+    except Exception as e:
+        logger.warning("refresh_session_cookies: failed to persist rotated cookies: %s", e)
+        return SessionRefreshResult(ok=True, rotated=False, reason="persist_failed")
+
+    return SessionRefreshResult(ok=True, rotated=True, reason=None)
+
+
+_keepalive_thread: threading.Thread | None = None
+_keepalive_lock = threading.Lock()
+
+
+def start_keepalive_daemon(interval: float = 600.0) -> bool:
+    """Start the background cookie-rotation daemon (idempotent).
+
+    A daemon thread pokes RotateCookies every ``interval`` seconds (default
+    600s, comfortably under the ~10-15 min rotation TTL) so an idle session
+    never lapses. Safe no-op if already running or if ``NOTEBOOKLM_COOKIES``
+    env auth is in use. Logs to the module logger (stderr) only — never stdout,
+    which would corrupt stdio MCP framing.
+
+    Returns:
+        True if a new daemon was started, False otherwise.
+    """
+    global _keepalive_thread
+    with _keepalive_lock:
+        if _keepalive_thread is not None and _keepalive_thread.is_alive():
+            return False
+        if os.environ.get("NOTEBOOKLM_COOKIES"):
+            logger.info("Keepalive daemon disabled: NOTEBOOKLM_COOKIES override is set.")
+            return False
+        thread = threading.Thread(
+            target=_keepalive_loop, args=(interval,), name="nlm-keepalive", daemon=True
+        )
+        _keepalive_thread = thread
+        thread.start()
+        logger.info("Cookie-rotation keepalive daemon started (interval=%.0fs).", interval)
+        return True
+
+
+def _keepalive_loop(interval: float) -> None:
+    """Daemon body: rotate the session cookie on a fixed cadence, forever."""
+    sleep_for = max(60.0, interval)
+    while True:
+        time.sleep(sleep_for)
+        try:
+            result = refresh_session_cookies()
+        except Exception as e:  # never let the daemon thread die
+            logger.warning("Keepalive iteration crashed: %s", e)
+            continue
+        if result["rotated"]:
+            logger.info("Keepalive: rotated session cookie.")
+        elif not result["ok"] and result["reason"] not in ("env_override", "no_tokens"):
+            logger.warning("Keepalive: refresh not ok (%s).", result["reason"])
 
 
 def get_active_auth_mtime() -> float:

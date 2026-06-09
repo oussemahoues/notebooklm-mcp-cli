@@ -119,14 +119,41 @@ def _get_port_map_file() -> Path:
     return get_storage_dir() / "chrome-port-map.json"
 
 
+def _pid_is_running(pid: int) -> bool:
+    """Return True if a process with this PID currently exists.
+
+    ``os.kill(pid, 0)`` is NOT a safe existence probe on Windows: signal 0 is
+    forwarded to ``TerminateProcess`` (it would KILL a process we own), and
+    ``OpenProcess`` against a process we don't own raises ``WinError 87``,
+    which CPython surfaces as an uncatchable ``SystemError``. So on Windows we
+    query ``tasklist``, which never touches the target process. POSIX keeps
+    ``os.kill``.
+    """
+    if platform.system() == "Windows":
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            ).stdout
+        except Exception:
+            return False
+        return f'"{pid}"' in out
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, ProcessLookupError):
+        return False
+
+
 def _read_port_map() -> dict[str, dict]:
     """Read the port map, pruning entries whose PIDs are no longer alive.
 
     Returns:
         Dict mapping port (as string key) to {"profile": str, "pid": int}.
     """
-    import os
-
     map_file = _get_port_map_file()
     if not map_file.exists():
         return {}
@@ -142,10 +169,9 @@ def _read_port_map() -> dict[str, dict]:
     for port_str, entry in data.items():
         pid = entry.get("pid")
         if pid is not None:
-            try:
-                os.kill(pid, 0)  # signal 0 = check if process exists
+            if _pid_is_running(pid):  # Windows-safe; never kills the target
                 alive[port_str] = entry
-            except (OSError, ProcessLookupError):
+            else:
                 changed = True  # PID is dead, skip it
         else:
             alive[port_str] = entry

@@ -10,6 +10,7 @@ from ._utils import (
     error_result,
     get_client,
     logged_tool,
+    mcp_logger,
     reset_client,
 )
 
@@ -49,6 +50,40 @@ def refresh_auth() -> ResultDict:
 
             usable, status, detail = credentials_are_usable(force=True)
             if not usable:
+                # Expired-but-present tokens — self-heal ladder before giving up
+                # Each rung is cheaper than the next.
+
+                # Rung 1: pure-HTTP cookie rotation (no browser). Revives the common
+                # case where __Secure-1PSIDTS lapsed but the master cookie is alive.
+                from notebooklm_tools.services.auth import refresh_session_cookies
+
+                rotated = refresh_session_cookies()
+                if rotated["ok"] and credentials_are_usable(force=True)[0]:
+                    reset_client()
+                    get_client()
+                    return {
+                        "status": "success",
+                        "message": "Re-authenticated via cookie rotation (no browser needed).",
+                    }
+
+                # Rung 2: silent headless re-auth from the durable Chrome profile.
+                try:
+                    from notebooklm_tools.utils.auth_browser import run_headless_auth
+                    from notebooklm_tools.utils.config import get_config
+
+                    tokens = run_headless_auth(profile_name=get_config().auth.default_profile)
+                    if tokens:
+                        reset_client()
+                        get_client()
+                        return {
+                            "status": "success",
+                            "message": "Re-authenticated headlessly from the saved Chrome profile.",
+                        }
+                except Exception as e:
+                    mcp_logger.debug(f"Headless re-auth during refresh_auth failed: {e}")
+
+                # All rungs failed — drop the stale client so it can't survive, then report.
+                reset_client()
                 return error_result(
                     "Auth tokens were reloaded from disk but are no longer valid "
                     f"(reason: {status}). A disk reload cannot revive expired "

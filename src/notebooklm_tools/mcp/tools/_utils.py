@@ -1,6 +1,7 @@
 """MCP Tools - Shared utilities and base components."""
 
 import functools
+import hashlib
 import inspect
 import json
 import logging
@@ -110,6 +111,25 @@ def set_query_timeout(timeout: float) -> None:
     _query_timeout = timeout
 
 
+def _auth_fingerprint(cookies: Any) -> str:
+    """Stable content fingerprint of a cookie set (dict or list[dict]).
+
+    Hashes the sorted name=value pairs so two cookie sets compare equal iff
+    their *values* match — independent of list-vs-dict form or ordering. Used
+    to decide when the on-disk credentials diverged from the running client.
+    """
+    if isinstance(cookies, list):
+        items = sorted((c.get("name", ""), c.get("value", "")) for c in cookies)
+    elif isinstance(cookies, dict):
+        items = sorted(cookies.items())
+    else:
+        return ""
+    digest = hashlib.sha256()
+    for name, value in items:
+        digest.update(f"{name}={value}\n".encode())
+    return digest.hexdigest()
+
+
 def get_client() -> NotebookLMClient:
     """Get or create the API client (thread-safe).
 
@@ -131,15 +151,18 @@ def get_client() -> NotebookLMClient:
                 reset_config()
                 cached = load_cached_tokens()
 
-                # Force re-init if cookies changed (profile switch) OR if disk
-                # tokens are newer than the running client (same-profile re-auth
-                # via `nlm login` — fixes Issue #161).
-                if cached:
-                    cookies_changed = getattr(_client, "cookies", None) != cached.cookies
-                    disk_is_newer = cached.extracted_at > getattr(_client, "_created_at", 0)
-                    if cookies_changed or disk_is_newer:
-                        mcp_logger.info("Authentication change detected, reloading client.")
-                        _client = None  # Reset directly; lock already held
+                # Rebuild only when the on-disk cookies differ in CONTENT from the
+                # running client's cookies. This is robust where the old
+                # `extracted_at > _created_at` heuristic was not: it ignores
+                # the second-granularity timestamp skew, the
+                # list-vs-dict mismatch, AND a client's own persisted cookie
+                # rotation (same content → no needless rebuild storm), while still
+                # catching `nlm login`, profile switches, and the keepalive daemon.
+                if cached and _auth_fingerprint(cached.cookies) != _auth_fingerprint(
+                    getattr(_client, "cookies", None)
+                ):
+                    mcp_logger.info("Authentication change detected on disk, reloading client.")
+                    _client = None  # Reset directly; lock already held
             except Exception as e:
                 mcp_logger.debug(f"Failed to check auth status: {e}")
 

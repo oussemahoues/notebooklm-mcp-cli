@@ -38,6 +38,24 @@ from .utils import (
 logger = logging.getLogger("notebooklm_mcp.api")
 logger.setLevel(logging.WARNING)  # Suppress internal API logs by default
 
+# Short-lived Google session cookies that the server rotates via Set-Cookie on
+# (almost) every response. httpx applies them to the live client jar, but they
+# must be copied back into self.cookies and persisted to disk — otherwise the
+# static snapshot can't rotate and the session dies in ~10 min. The long-lived
+# master cookies (__Secure-1PSID, SID, ...) are stable for
+# weeks and are intentionally NOT in this set.
+_ROTATING_COOKIE_NAMES = frozenset(
+    {
+        "__Secure-1PSIDTS",
+        "__Secure-3PSIDTS",
+        "__Secure-1PSIDCC",
+        "__Secure-3PSIDCC",
+        "SIDCC",
+        "__Secure-1PSIDRTS",
+        "__Secure-3PSIDRTS",
+    }
+)
+
 
 def _safe_int_env(name: str, default: int) -> int:
     """Read an integer env var, falling back to `default` if missing or unparseable.
@@ -336,6 +354,9 @@ class BaseClient:
         self._session_id = session_id
         self._bl = build_label
         self._created_at: float = _time.time()
+        # Cooldown guard so auth-failure recovery can't hammer RotateCookies (429)
+        # or spin.
+        self._last_rotate_attempt: float = 0.0
 
         # Conversation cache for follow-up queries.
         # Key: conversation_id, Value: list of ConversationTurn objects.
@@ -433,6 +454,68 @@ class BaseClient:
             return "; ".join(f"{k}={v}" for k, v in simple_cookies.items())
         else:
             return "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+
+    def _cookies_as_dict(self) -> dict[str, str]:
+        """Flatten self.cookies (dict or list[dict]) to a name→value dict.
+
+        Used when persisting to the on-disk cache, whose ``AuthTokens.cookies``
+        is a plain ``dict[str, str]``. Domain/path metadata on list-form cookies
+        is intentionally dropped — the client re-applies the standard Google
+        domains on load (see ``_get_httpx_cookies``).
+        """
+        if isinstance(self.cookies, list):
+            return {c["name"]: c["value"] for c in self.cookies if "name" in c and "value" in c}
+        return dict(self.cookies)
+
+    def _sync_rotated_cookies(self, client: httpx.Client) -> bool:
+        """Absorb rotated session cookies from the live httpx jar into self.cookies.
+
+        Google rotates short-lived cookies (``__Secure-1PSIDTS``, ``*SIDCC``, …)
+        via ``Set-Cookie`` on (almost) every response. httpx applies them to the
+        client's in-memory jar, but unless we copy them back into ``self.cookies``
+        they vanish the moment the client is rebuilt — which is exactly why a
+        static snapshot dies in ~10 min. Mirroring what a
+        browser does (persist the rotation) keeps an active session alive forever.
+
+        Returns True if any rotating cookie changed, so the caller can persist.
+        """
+        try:
+            jar_values: dict[str, str] = {}
+            for cookie in client.cookies.jar:
+                if cookie.name in _ROTATING_COOKIE_NAMES and cookie.value:
+                    # The .google.com value is authoritative; ignore the
+                    # .googleusercontent.com mirror we set ourselves.
+                    if cookie.domain and "googleusercontent" in cookie.domain:
+                        continue
+                    jar_values[cookie.name] = cookie.value
+        except Exception as e:  # pragma: no cover - defensive
+            logger.debug("Could not read rotated cookies from jar: %s", e)
+            return False
+
+        if not jar_values:
+            return False
+
+        changed = False
+        with self._state_lock:
+            if isinstance(self.cookies, list):
+                existing_names = {c.get("name") for c in self.cookies}
+                for c in self.cookies:
+                    name = c.get("name")
+                    if name in jar_values and c.get("value") != jar_values[name]:
+                        c["value"] = jar_values[name]
+                        changed = True
+                for name, value in jar_values.items():
+                    if name not in existing_names:
+                        self.cookies.append(
+                            {"name": name, "value": value, "domain": ".google.com", "path": "/"}
+                        )
+                        changed = True
+            else:
+                for name, value in jar_values.items():
+                    if self.cookies.get(name) != value:
+                        self.cookies[name] = value
+                        changed = True
+        return changed
 
     # =========================================================================
     # HTTP Client Management
@@ -712,6 +795,14 @@ class BaseClient:
 
             response.raise_for_status()
 
+            # Persist any cookies Google rotated on this response (Set-Cookie).
+            # httpx already applied them to `client`'s jar; copy them back to
+            # self.cookies + disk so the session keeps rotating like a browser
+            # instead of dying in ~10 min. Cheap: only
+            # writes when a rotating cookie actually changed.
+            if self._sync_rotated_cookies(client):
+                self._update_cached_tokens()
+
             # Check for RPC-level errors (soft auth failure)
             parsed = self._parse_response(response.text)
             result = self._extract_rpc_result(parsed, rpc_id)
@@ -889,15 +980,21 @@ class BaseClient:
             # Load existing cache or create new
             cached = load_cached_tokens()
             if cached:
-                # Update existing cache with new tokens
+                # Update existing cache with new tokens.
+                # IMPORTANT: persist self.cookies too — Google rotates short-lived
+                # session cookies on every response (see _sync_rotated_cookies);
+                # without re-saving them here the rotation is silently dropped and
+                # the on-disk snapshot goes stale in ~10 min.
+                cached.cookies = self._cookies_as_dict()
                 cached.csrf_token = self.csrf_token
                 cached.session_id = self._session_id
+                cached.extracted_at = time.time()
                 if self._bl:
                     cached.build_label = self._bl
             else:
                 # Create new cache entry
                 cached = AuthTokens(
-                    cookies=self.cookies,
+                    cookies=self._cookies_as_dict(),
                     csrf_token=self.csrf_token,
                     session_id=self._session_id,
                     build_label=self._bl,
@@ -909,12 +1006,58 @@ class BaseClient:
             # Non-critical: caching is an optimization, but log at debug level
             logger.debug(f"Failed to update auth token cache: {e}")
 
+    def _rotate_cookies_with_cooldown(self, min_interval: float = 60.0) -> bool:
+        """Refresh the rotating session cookie in-place via RotateCookies (no browser).
+
+        Handles the common §2.3 case where ``__Secure-1PSIDTS`` lapsed but the
+        master ``__Secure-1PSID`` is still alive: a single HTTP poke revives the
+        session far more cheaply than relaunching headless Chrome. Cooldown-guarded
+        so a truly-dead session can't hammer RotateCookies (429) or loop.
+
+        Returns True if cookies were refreshed (caller should retry the RPC).
+        """
+        import time as _time
+
+        now = _time.time()
+        if now - self._last_rotate_attempt < min_interval:
+            return False
+        self._last_rotate_attempt = now
+
+        try:
+            from .keepalive import RotationError, rotate_cookies
+
+            updated = rotate_cookies(self._cookies_as_dict())
+        except RotationError:
+            return False  # 401 — master cookie dead; rotation can't help.
+        except Exception as e:
+            logger.debug("Cookie rotation during recovery failed: %s", e)
+            return False
+
+        if not updated:
+            return False
+
+        with self._state_lock:
+            self.cookies = updated
+            self._client = None
+        # Re-extract a fresh CSRF/session with the revived cookies so the retry
+        # has fully-valid state; persists cookies + tokens to disk as a side effect.
+        try:
+            self._refresh_auth_tokens()
+        except Exception as e:
+            logger.debug("CSRF refresh after rotation failed: %s", e)
+        return True
+
     def _try_reload_or_headless_auth(self) -> bool:
-        """Try to recover authentication by reloading from disk or running headless auth.
+        """Try to recover authentication by rotating, reloading from disk, or headless auth.
 
         Returns True if new valid tokens were obtained, False otherwise.
         """
         from .auth import load_cached_tokens
+
+        # Layer 2a: Pure-HTTP cookie rotation (cheap, no browser). The first and
+        # best rung for the §2.3 case (rotating cookie lapsed, master alive).
+        if self._rotate_cookies_with_cooldown():
+            return True
 
         # Layer 2: Reload cookies from disk (profile or legacy auth.json).
         # load_cached_tokens() checks the default profile first, then falls

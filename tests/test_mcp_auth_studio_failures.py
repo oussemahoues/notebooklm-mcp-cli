@@ -62,6 +62,23 @@ def test_refresh_auth_does_not_claim_success_when_tokens_are_expired(monkeypatch
     )
     # ...but auth probes report stale even though this test expects failure.
     _patch_credentials_usable(monkeypatch, usable=False, status="stale")
+    # ...and the automatic self-heal rungs (pure-HTTP cookie rotation, then
+    # headless re-auth) both fail, so we're in the genuinely-unrecoverable case
+    # where refresh_auth must tell the user to run `nlm login`.
+    # In the grafted 0.7.2 flow the cached branch returns on the failed
+    # credentials_are_usable() check above and never reaches these rungs; the
+    # patches are defensive (and target the grafted code paths:
+    # services.auth.refresh_session_cookies and utils.auth_browser.run_headless_auth).
+    monkeypatch.setattr(
+        "notebooklm_tools.services.auth.refresh_session_cookies",
+        lambda profile=None: {"ok": False, "rotated": False, "reason": "expired"},
+        raising=True,
+    )
+    monkeypatch.setattr(
+        "notebooklm_tools.utils.auth_browser.run_headless_auth",
+        lambda *a, **k: None,
+        raising=True,
+    )
     monkeypatch.delenv("NOTEBOOKLM_COOKIES", raising=False)
 
     result = auth_tools.refresh_auth()

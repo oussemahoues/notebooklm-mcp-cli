@@ -24,6 +24,7 @@ def test_shim_reexports_expected_auth_symbols():
             "AuthManager",
             "AuthProbeResult",
             "AuthTokens",
+            "SessionRefreshResult",
             "check_auth",
             "confirm_auth_via_api",
             "credentials_are_usable",
@@ -31,7 +32,9 @@ def test_shim_reexports_expected_auth_symbols():
             "get_auth_health_checker",
             "get_cache_path",
             "load_cached_tokens",
+            "refresh_session_cookies",
             "save_tokens_to_cache",
+            "start_keepalive_daemon",
             "validate_cookies",
         ]
     )
@@ -348,3 +351,103 @@ def test_get_active_auth_mtime_swallows_exceptions(monkeypatch):
     )
 
     assert services_auth.get_active_auth_mtime() == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# refresh_session_cookies — browserless keepalive orchestration (L2)
+# --------------------------------------------------------------------------- #
+from types import SimpleNamespace  # noqa: E402
+
+import notebooklm_tools.core.keepalive as core_keepalive  # noqa: E402
+
+
+class _FakeManager:
+    """Stand-in AuthManager that records the last save_profile() call."""
+
+    last_saved: dict | None = None
+
+    def __init__(self, profile=None):
+        self.profile = profile
+
+    def profile_exists(self):
+        return True
+
+    def load_profile(self):
+        return SimpleNamespace(
+            cookies={"__Secure-1PSID": "master", "__Secure-1PSIDTS": "OLD"},
+            csrf_token="csrf",
+            session_id="sid",
+            email="user@example.com",
+            build_label="bl",
+        )
+
+    def save_profile(self, **kwargs):
+        type(self).last_saved = kwargs
+
+
+def test_refresh_session_cookies_persists_rotation(monkeypatch):
+    monkeypatch.delenv("NOTEBOOKLM_COOKIES", raising=False)
+    _FakeManager.last_saved = None
+    monkeypatch.setattr(core_auth, "AuthManager", _FakeManager, raising=True)
+    monkeypatch.setattr(
+        core_keepalive,
+        "rotate_cookies",
+        lambda cookies: {"__Secure-1PSID": "master", "__Secure-1PSIDTS": "NEW"},
+        raising=True,
+    )
+
+    result = services_auth.refresh_session_cookies(profile="default")
+
+    assert result["ok"] is True
+    assert result["rotated"] is True
+    assert _FakeManager.last_saved is not None
+    assert _FakeManager.last_saved["cookies"]["__Secure-1PSIDTS"] == "NEW"
+
+
+def test_refresh_session_cookies_no_change(monkeypatch):
+    monkeypatch.delenv("NOTEBOOKLM_COOKIES", raising=False)
+    _FakeManager.last_saved = None
+    monkeypatch.setattr(core_auth, "AuthManager", _FakeManager, raising=True)
+    monkeypatch.setattr(core_keepalive, "rotate_cookies", lambda cookies: None, raising=True)
+
+    result = services_auth.refresh_session_cookies(profile="default")
+
+    assert result == {"ok": True, "rotated": False, "reason": None}
+    assert _FakeManager.last_saved is None  # nothing to persist
+
+
+def test_refresh_session_cookies_reports_expired_on_401(monkeypatch):
+    monkeypatch.delenv("NOTEBOOKLM_COOKIES", raising=False)
+    monkeypatch.setattr(core_auth, "AuthManager", _FakeManager, raising=True)
+
+    def _raise(cookies):
+        raise core_keepalive.RotationError("401")
+
+    monkeypatch.setattr(core_keepalive, "rotate_cookies", _raise, raising=True)
+
+    result = services_auth.refresh_session_cookies(profile="default")
+    assert result == {"ok": False, "rotated": False, "reason": "expired"}
+
+
+def test_refresh_session_cookies_env_override_is_noop(monkeypatch):
+    monkeypatch.setenv("NOTEBOOKLM_COOKIES", "SID=x")
+    result = services_auth.refresh_session_cookies(profile="default")
+    assert result == {"ok": False, "rotated": False, "reason": "env_override"}
+
+
+def test_refresh_session_cookies_handles_permission_error(monkeypatch):
+    # Credential store inaccessible (e.g. dir owned by Admins, no Users ACE) must
+    # degrade to a clean verdict, never propagate PermissionError to the caller.
+    monkeypatch.delenv("NOTEBOOKLM_COOKIES", raising=False)
+
+    class _DeniedManager:
+        def __init__(self, profile=None):
+            pass
+
+        def profile_exists(self):
+            raise PermissionError("Cannot write to ...profiles/default")
+
+    monkeypatch.setattr(core_auth, "AuthManager", _DeniedManager, raising=True)
+
+    result = services_auth.refresh_session_cookies(profile="default")
+    assert result == {"ok": False, "rotated": False, "reason": "permission_denied"}
