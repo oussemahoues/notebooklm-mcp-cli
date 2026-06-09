@@ -19,7 +19,7 @@ nlm research start "query" --notebook-id <id>  # Discover sources
 ### Critical Rules
 
 1. **Always authenticate first**: `nlm login` before operations
-2. **Sessions expire in ~20 minutes**: Re-run `nlm login` if auth fails
+2. **Sessions self-refresh** (rotating-cookie keepalive): if auth fails, try `nlm auth refresh` (no browser) first, then `nlm login`
 3. **`--confirm` required** for generation/delete commands
 4. **Capture IDs from output** for subsequent operations
 5. **Use `nlm alias set`** to simplify UUIDs

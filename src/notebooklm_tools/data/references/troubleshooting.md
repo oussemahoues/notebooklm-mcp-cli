@@ -6,7 +6,7 @@ This document provides detailed solutions for common issues when using the `nlm`
 
 | Symptom | Likely Cause | Quick Fix |
 |---------|--------------|-----------|
-| "Cookies have expired" | Session timeout | `nlm login` |
+| "Cookies have expired" | Rotating cookie lapsed | `nlm auth refresh` (no browser); if that fails, `nlm login` |
 | "Notebook not found" | Invalid/stale ID | `nlm notebook list` |
 | "Source not found" | Invalid source ID | `nlm source list <nb-id>` |
 | Browser doesn't open | Port conflict | Close existing browser, retry |
@@ -26,18 +26,32 @@ Error: Cookies have expired. Please run 'nlm login' to re-authenticate.
 Error: authentication may have expired
 ```
 
-**Cause:** NotebookLM sessions last approximately 20 minutes.
+**Cause:** Google rotates a short-lived session cookie (`__Secure-1PSIDTS`) every
+~10-15 min. A captured session that isn't refreshed lapses in ~10-20 min.
 
-**Solution:**
+**Solution (lightest first):**
 ```bash
+# 1. Browserless renewal — pokes RotateCookies and re-saves the cookie
+nlm auth refresh
+
+# 2. Only if rotation reports the session is fully expired (401)
 nlm login
 ```
 
-**Prevention:** For long-running scripts, implement periodic re-authentication:
-```bash
-# Check auth before critical operations
-nlm login --check || nlm login
-```
+**Prevention — keepalive is now automatic:**
+- The **MCP server** runs an in-process keepalive daemon that refreshes the cookie
+  every ~10 min while it's running (tune with `NOTEBOOKLM_KEEPALIVE_INTERVAL`
+  seconds; `0` disables). Active sessions also persist each rotation as you use them.
+- For **idle profiles with no running server**, schedule `nlm auth refresh` every
+  ~15 min (Windows Task Scheduler / cron) — see `nlm auth refresh` in the command
+  reference.
+
+**Windows note (permission/elevation):** if `nlm auth refresh` or the MCP server
+reports it cannot access the credential store (`WinError 5` / "permission denied"
+on `~/.notebooklm-mcp-cli/profiles`), the store is owned by Administrators with no
+Users ACE. Run the client from the **same (elevated) account** that created the
+profile, or grant your user access to that folder. Keepalive cannot persist if the
+process can't write the store.
 
 ### Browser Doesn't Launch
 

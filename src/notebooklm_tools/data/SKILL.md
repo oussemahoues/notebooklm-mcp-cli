@@ -49,7 +49,7 @@ nlm --version           # Check installed version
 ## Critical Rules (Read First!)
 
 1. **Always authenticate first**: Run `nlm login` before any operations
-2. **Sessions expire in ~20 minutes**: Re-run `nlm login` if commands start failing
+2. **Sessions self-refresh**: a rotating cookie is renewed automatically (keepalive). If commands fail with auth errors, try `nlm auth refresh` (no browser) first, then `nlm login`
 3. **⚠️ ALWAYS ASK USER BEFORE DELETE**: Before executing ANY delete command, ask the user for explicit confirmation. Deletions are **irreversible**. Show what will be deleted and warn about permanent data loss.
 4. **`--confirm` is REQUIRED**: All generation and delete commands need `--confirm` or `-y` (CLI) or `confirm=True` (MCP)
 5. **Research requires `--notebook-id`**: The flag is mandatory, not positional
@@ -115,8 +115,9 @@ nlm login
 
 # Then reload tokens in MCP
 mcp__notebooklm-mcp__refresh_auth()
-# Returns status: "success" (valid), "expired" (tokens dead, run `nlm login`),
-# or "error". `nlm login` is the only recovery path for "expired".
+# refresh_auth now SELF-HEALS: it reloads disk tokens, and if those are stale it
+# tries a browserless cookie rotation, then a silent headless re-auth, before
+# giving up. Returns "success" (revived/valid) or "expired" (run `nlm login`).
 ```
 
 Or manually save cookies via MCP (fallback):
@@ -131,6 +132,7 @@ mcp__notebooklm-mcp__save_auth_tokens(cookies="<cookie_header>")
 ```bash
 nlm login                           # Launch browser, extract cookies (primary method)
 nlm login --check                   # Validate current session
+nlm auth refresh                    # Renew the rotating cookie (no browser) — keepalive
 nlm login --profile work            # Use named profile for multiple accounts
 nlm login --provider openclaw --cdp-url http://127.0.0.1:18800  # External CDP provider
 nlm login switch <profile>          # Switch the default profile
@@ -141,7 +143,7 @@ nlm login profile rename <old> <new> # Rename a profile
 
 **Multi-Profile Support**: Each profile gets its own isolated browser session (supports Chrome, Arc, Brave, Edge, Chromium, and more), so you can be logged into multiple Google accounts simultaneously.
 
-**Session lifetime**: ~20 minutes. Re-authenticate when commands fail with auth errors.
+**Session lifetime**: Google rotates a short-lived cookie every ~10-15 min. The MCP server auto-refreshes it (in-process keepalive daemon); active use also persists each rotation. If a session still lapses, `nlm auth refresh` renews it without a browser; `nlm login` is the full re-auth. For idle profiles with no running server, schedule `nlm auth refresh` every ~15 min.
 
 **Switching MCP Accounts**: The MCP server always uses the active default profile. If you need to switch which Google account the MCP server is communicating with, you MUST use the CLI: run `nlm login switch <name>`. Your next MCP tool call will instantly use the new account.
 
@@ -770,8 +772,8 @@ nlm pipeline run <id> ingest-and-podcast --url "https://example.com"
 
 | Error | Cause | Solution |
 |-------|-------|----------|
-| "Cookies have expired" | Session timeout | `nlm login` |
-| "authentication may have expired" | Session timeout | `nlm login` |
+| "Cookies have expired" | Rotating cookie lapsed | `nlm auth refresh` (no browser); else `nlm login` |
+| "authentication may have expired" | Rotating cookie lapsed | `nlm auth refresh`; else `nlm login` |
 | "Notebook not found" | Invalid ID | `nlm notebook list` |
 | "Source not found" | Invalid ID | `nlm source list <nb-id>` |
 | "Rate limit exceeded" | Too many calls | Wait 30s, retry |

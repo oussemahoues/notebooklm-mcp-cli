@@ -99,6 +99,37 @@ nlm login switch work
 #         Account: jsmith@company.com
 ```
 
+### nlm auth refresh
+
+Renew the rotating Google session cookie **without launching a browser**. Pokes
+`accounts.google.com/RotateCookies` to refresh `__Secure-1PSIDTS` and persists it,
+extending the session the same way an open browser tab does. Use this instead of
+`nlm login` when the session just needs a keepalive (not a full re-auth).
+
+```bash
+nlm auth refresh [OPTIONS]
+```
+
+| Option | Short | Description |
+|--------|-------|-------------|
+| `--profile` | `-p` | Profile to refresh (default: active profile) |
+
+**Behavior / exit codes:**
+- Cookie rotated and saved, or session still valid → exits `0`.
+- `RotateCookies` returns 401 (session fully expired) → non-zero; run `nlm login`.
+
+**Scheduling (keep an idle profile alive):** the MCP server already runs an
+in-process keepalive daemon while it's up, but for idle profiles with no running
+server, schedule this every ~15 minutes:
+```bash
+# Windows Task Scheduler (run as the account that owns the credential store)
+schtasks /Create /SC MINUTE /MO 15 /TN "NotebookLM cookie refresh" \
+  /TR "\"C:\Users\<you>\.local\bin\nlm.exe\" auth refresh" /RL HIGHEST /F
+
+# cron (POSIX)
+*/15 * * * * nlm auth refresh
+```
+
 ---
 
 ## Notebook Commands

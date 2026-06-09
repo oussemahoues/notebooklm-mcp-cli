@@ -466,8 +466,9 @@ To avoid hitting API rate limits:
 ### Pattern: Re-authentication on failure
 
 ```bash
-# Try command, re-auth if fails
-nlm notebook list || (nlm login && nlm notebook list)
+# Try command; on auth failure, renew the rotating cookie (no browser) first,
+# and only fall back to a full browser login if that can't revive the session.
+nlm notebook list || (nlm auth refresh && nlm notebook list) || (nlm login && nlm notebook list)
 ```
 
 ### Pattern: Retry with backoff
