@@ -258,14 +258,15 @@ def extract_session_id_from_page(html: str) -> str | None:
 
 
 def parse_cookies_from_chrome_format(cookies_list: list[dict]) -> dict[str, str]:
-    """Parse cookies from Chrome DevTools format to simple dict."""
-    result = {}
-    for cookie in cookies_list:
-        name = cookie.get("name", "")
-        value = cookie.get("value", "")
-        if name:
-            result[name] = value
-    return result
+    """Parse cookies from Chrome DevTools format to simple dict.
+
+    Domain-aware: keeps only cookies a browser would send to NotebookLM so a
+    foreign-domain copy of a name (e.g. a .google.tn / .youtube.com SID) cannot
+    shadow the real .google.com value. See ``collapse_chrome_cookies``.
+    """
+    from notebooklm_tools.core.utils import collapse_chrome_cookies
+
+    return collapse_chrome_cookies(cookies_list)
 
 
 # Tokens that need to be present for auth to work
@@ -502,8 +503,11 @@ class AuthManager:
         """Get cookies for the current profile as simple dict."""
         profile = self.load_profile()
         if isinstance(profile.cookies, list):
-            # Convert list[dict] to dict[str, str]
-            return {c["name"]: c["value"] for c in profile.cookies if "name" in c and "value" in c}
+            # Domain-aware collapse so a foreign-domain copy of a name cannot
+            # shadow the real NotebookLM session value.
+            from notebooklm_tools.core.utils import collapse_chrome_cookies
+
+            return collapse_chrome_cookies(profile.cookies)
         return profile.cookies
 
     def get_raw_cookies(self) -> list[dict] | dict[str, str]:

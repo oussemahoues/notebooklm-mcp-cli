@@ -941,16 +941,23 @@ def execute_cdp_command(
 
 
 def get_page_cookies(ws_url: str) -> list[dict]:
-    """Get all cookies for the page via CDP.
+    """Get the NotebookLM-applicable cookies for the page via CDP.
 
     This is the key function that avoids keychain access!
-    Uses Network.getAllCookies CDP command to get cookies for all domains.
+    Uses Network.getAllCookies CDP command, which returns cookies for *every*
+    domain in the browser. We scope the result to cookies a browser would send
+    to the NotebookLM host so same-named cookies captured for other Google
+    properties (.google.tn, .youtube.com, ...) cannot shadow the real session
+    when the list is later collapsed to a {name: value} dict.
 
     Returns:
-        List of cookie objects (dicts) including name, value, domain, path, etc.
+        List of cookie objects (dicts) including name, value, domain, path, etc.,
+        ordered least-specific-domain first.
     """
+    from notebooklm_tools.core.utils import scope_cookies_to_host
+
     result = execute_cdp_command(ws_url, "Network.getAllCookies")
-    return result.get("cookies", [])
+    return scope_cookies_to_host(result.get("cookies", []))
 
 
 def get_page_html(ws_url: str) -> str:

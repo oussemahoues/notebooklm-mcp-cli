@@ -115,16 +115,75 @@ def parse_timestamp(ts_array: list | None) -> str | None:
         return None
 
 
+# Host the NotebookLM API client talks to. Cookies are scoped to what a browser
+# would actually send here so same-named cookies captured for other Google
+# properties (.google.tn, .youtube.com, accounts.google.com, ...) cannot shadow
+# the real .google.com / notebooklm.google.com session.
+NOTEBOOKLM_COOKIE_HOST = "notebooklm.google.com"
+
+
+def cookie_domain_matches_host(domain: str, host: str = NOTEBOOKLM_COOKIE_HOST) -> bool:
+    """Return True if a cookie with ``domain`` would be sent to ``host``.
+
+    Mirrors browser cookie-domain matching: a leading dot is ignored and the
+    host must equal the domain or be a sub-domain of it.
+    """
+    d = (domain or "").lstrip(".").lower()
+    return bool(d) and (host == d or host.endswith("." + d))
+
+
+def scope_cookies_to_host(
+    cookies: list[dict[str, Any]], host: str = NOTEBOOKLM_COOKIE_HOST
+) -> list[dict[str, Any]]:
+    """Drop cookies a browser would not send to ``host`` and order the rest so a
+    downstream last-write-wins collapse keeps the most specific (correct) value.
+
+    ``Network.getAllCookies`` returns cookies for *every* domain in the browser,
+    so names like ``SID``/``SAPISID`` appear for ``.google.com``, ``.google.tn``
+    and ``.youtube.com`` with different values. Without scoping, a domain-blind
+    ``{c["name"]: c["value"]}`` keeps whichever appears last and can send a
+    foreign session to NotebookLM -> gRPC 16 UNAUTHENTICATED.
+
+    Cookies without a ``domain`` key are kept (e.g. manual header pastes).
+    """
+    scoped = [
+        c
+        for c in cookies
+        if c.get("domain") is None or cookie_domain_matches_host(c["domain"], host)
+    ]
+    # Least-specific domain first so a later last-wins collapse keeps the most
+    # specific value for any duplicate name.
+    scoped.sort(key=lambda c: len((c.get("domain") or "").lstrip(".")))
+    return scoped
+
+
+def collapse_chrome_cookies(
+    cookies: list[dict[str, Any]], host: str = NOTEBOOKLM_COOKIE_HOST
+) -> dict[str, str]:
+    """Collapse Chrome-format cookie objects to a ``{name: value}`` dict.
+
+    Keeps only cookies applicable to ``host`` and, for a name present on several
+    applicable domains, prefers the most specific one. See ``scope_cookies_to_host``.
+    """
+    result: dict[str, str] = {}
+    for c in scope_cookies_to_host(cookies, host):
+        name = c.get("name")
+        value = c.get("value")
+        if name and value is not None:
+            result[name] = value
+    return result
+
+
 def extract_cookies_from_chrome_export(cookie_data: str | list[dict]) -> dict[str, str]:
     """Extract cookies from Chrome export format (JSON) or header string."""
     if isinstance(cookie_data, list):
-        return {c.get("name"): c.get("value") for c in cookie_data if "name" in c and "value" in c}
+        return collapse_chrome_cookies(cookie_data)
     if not isinstance(cookie_data, str):
         return {}
     try:
         data = json.loads(cookie_data)
         if isinstance(data, list):
-            return {c.get("name"): c.get("value") for c in data if "name" in c and "value" in c}
+            return collapse_chrome_cookies(data)
         if isinstance(data, dict):
             return {str(k): str(v) for k, v in data.items()}
     except json.JSONDecodeError:
